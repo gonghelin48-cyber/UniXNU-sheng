@@ -1,0 +1,88 @@
+name: build-root-userdata
+on:
+  workflow_dispatch:
+    inputs:
+      device_ref:
+        description: Pinned UniXNU-sheng commit
+        type: string
+        default: 7ef60815836d540da312697b89712956094d2a77
+      core_ref:
+        description: Pinned UniXNU core commit
+        type: string
+        default: 6a8a3639b16b2bae452034e3701b03d8d9a4b111
+permissions:
+  contents: read
+concurrency:
+  group: build-root-userdata-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  root-userdata:
+    runs-on: macos-26-arm64
+    timeout-minutes: 240
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_UPGRADE: 1
+      HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: 1
+      HOMEBREW_NO_ANALYTICS: 1
+      NO_COLOR: 1
+    steps:
+      - name: Check out pinned device source
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU-sheng
+          ref: ${{ inputs.device_ref }}
+          path: device
+      - name: Check out pinned core source
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ inputs.core_ref }}
+          path: UniXNU
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify pinned revisions and Apple decryption tool
+        run: |
+          set -euo pipefail
+          test "$(git -C device rev-parse HEAD)" = "${{ inputs.device_ref }}"
+          test "$(git -C UniXNU rev-parse HEAD)" = "${{ inputs.core_ref }}"
+          uname -a
+          sw_vers
+          df -h /
+          python3 --version
+          ls -l /usr/bin/aea /usr/bin/hdiutil
+      - name: Install ipsw and zstd
+        run: |
+          set -euo pipefail
+          brew install blacktop/tap/ipsw zstd
+          command -v ipsw
+          command -v zstd
+      - name: Build macOS userdata root image from Apple IPSW
+        working-directory: UniXNU
+        env:
+          IPSW_URL: https://updates.cdn-apple.com/2026FallSeed/53df7654-4865-4259-8dae-30177b76f104/UniversalMac_27.3_26C5035r_Restore.ipsw
+          UNIXNU_IPSW_JOBS: '32'
+        run: |
+          set -euo pipefail
+          ./unixnu build userdata --out "$GITHUB_WORKSPACE/work-out" -D ../device --os macos-27 --ipsw "$IPSW_URL"
+      - name: Verify and stage root image
+        env:
+          WORK: work-out/sheng/macos-27.3-26C5035r/sheng_macos/userdata
+        run: |
+          set -euo pipefail
+          ls -lh "$WORK"
+          cat "$WORK/userdata-root.json"
+          mkdir -p artifacts
+          cp "$WORK/userdata-root.json" artifacts/
+          cp work-out/sheng/macos-27.3-26C5035r/sheng_macos/package.manifest.json artifacts/ || true
+          zstd -T0 -3 --sparse "$WORK/userdata-root.img" -o artifacts/userdata-root.img.zst
+          ls -lh artifacts
+          shasum -a 256 artifacts/*
+      - name: Upload compressed root image
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-macos-root-userdata-${{ github.run_id }}
+          path: artifacts/
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
